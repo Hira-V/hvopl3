@@ -7,6 +7,8 @@
 // in several set-ups. Same source on the host (the bank from argv) and bare metal (linked in: vec/drv.sh
 // under qemu, a25/drv.sh under rv32emu): the digests must be identical. The stream set-up replays its
 // records with hvopl3::play and must give the 4-chip set-up's digest.
+// The parts set-ups render through render_parts, three parts out on their own: main and the parts must add up
+// to the plain set-up's digest (printed "sum same"), and the parts' own digest must be the host's on every target.
 // HV_COUNT (the A25): instructions a 48 kHz frame in the driver alone and in the chips' render, instead.
 //
 #include <stdint.h>
@@ -46,6 +48,9 @@ alignas(16) static uint8_t poolmem[80000];
 static drv::Pool *pool;
 static int32_t D[2 * 2 * BLOCK_], R[2 * 2 * BLOCK_], C[2 * 2 * BLOCK_];
 static uint32_t recs[16384];
+enum : uint32_t { PARTS = 0x0209 };   // channels 1, 4 and 10 (the drums) out on their own
+static int32_t P[3][2 * 2 * BLOCK_];
+static uint32_t last_hd, last_hb;     // the last plain set-up's digests
 
 #ifdef HV_COUNT
 static inline uint64_t instret() {
@@ -62,16 +67,24 @@ uint32_t bench_chip_render(Chip &c, const Output &o, uint32_t n) {
 	g_chip += instret() - t0;
 	return r;
 }
+uint32_t bench_chip_render_split(Chip &c, const Output *o, uint32_t n, const uint8_t *route, uint32_t frames) {
+	const uint64_t t0 = instret();
+	const uint32_t r = render_split(c, o, n, route, frames);
+	g_chip += instret() - t0;
+	return r;
+}
 #endif
 
 static inline uint32_t mix(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
 
-static void run(const char *label, uint32_t nchips, Rate rate, uint32_t flags, bool stream, bool hard = false, uint8_t curve = 0) {
+static void run(const char *label, uint32_t nchips, Rate rate, uint32_t flags, bool stream, bool hard = false, uint8_t curve = 0, uint32_t mask = 0) {
 	drv::Config c = drv::default_config();
 	c.chips = nchips; c.rate = rate; c.chip_flags = flags; c.stream = stream; c.hard_pan = hard; c.curve = curve;
 	drv::init(d, *pool, chips, c);
 	const uint32_t scale = rate / 48000, frames = SECONDS * 48000 * scale;
-	uint32_t hd = 2166136261u, hb = 2166136261u, e = 0;
+	uint32_t hd = 2166136261u, hb = 2166136261u, hp = 2166136261u, e = 0;
+	Output parts[drv::MIDI_CHANNELS] = {};
+	for (uint32_t p = 0, i = 0; p < drv::MIDI_CHANNELS; ++p) if (mask >> p & 1) parts[p] = Output{P[i++], nullptr, nullptr, false};
 #ifdef HV_COUNT
 	uint64_t total = 0;
 	g_chip = 0;
@@ -85,11 +98,15 @@ static void run(const char *label, uint32_t nchips, Rate rate, uint32_t flags, b
 			const Output o = {D, R, C, false};
 #ifdef HV_COUNT
 			const uint64_t t0 = instret();
-			drv::render(d, o, n);
+			if (mask) drv::render_parts(d, o, mask, parts, n); else drv::render(d, o, n);
 			total += instret() - t0;
 #else
-			drv::render(d, o, n);
+			if (mask) drv::render_parts(d, o, mask, parts, n); else drv::render(d, o, n);
 #endif
+			for (uint32_t i = 0; mask && i < 2 * n; ++i) {
+				hp = mix(mix(mix(hp, uint32_t(P[0][i])), uint32_t(P[1][i])), uint32_t(P[2][i]));
+				D[i] += P[0][i] + P[1][i] + P[2][i];
+			}
 		} else {
 			for (uint32_t i = 0; i < 2 * n; ++i) D[i] = 0;
 			done = 0;
@@ -111,7 +128,10 @@ static void run(const char *label, uint32_t nchips, Rate rate, uint32_t flags, b
 	puts_(" insns/frame, driver/chips "); dec(div_u64((total - g_chip) * 1000, g_chip ? g_chip : 1)); puts_(" per mille\n");
 	(void)hd; (void)hb;
 #else
-	puts_(label); putc_(' '); hex(hd); putc_(' '); hex(hb); putc_('\n');
+	puts_(label); putc_(' '); hex(hd); putc_(' '); hex(hb);
+	if (mask) { putc_(' '); hex(hp); puts_(hd == last_hd && hb == last_hb ? " sum same" : " sum DIFF"); }
+	putc_('\n');
+	if (!mask) { last_hd = hd; last_hb = hb; }
 #endif
 }
 
@@ -141,6 +161,8 @@ int main(int argc, char **argv) {
 #ifdef HV_COUNT
 	run("1chip", 1, RATE_48K, 0, false);
 	run("4chips", 4, RATE_48K, 0, false);
+	run("1parts", 1, RATE_48K, 0, false, false, 0, PARTS);
+	run("4parts", 4, RATE_48K, 0, false, false, 0, PARTS);
 #else
 	run("1chip", 1, RATE_48K, 0, false);
 	run("4chips", 4, RATE_48K, 0, false);
@@ -148,6 +170,12 @@ int main(int argc, char **argv) {
 	run("96k", 2, RATE_96K, 0, false);
 	run("hq", 2, RATE_48K, HQ_PHASE | HQ_ENVELOPE | HQ_MODULATION, false);
 	run("hard", 1, RATE_48K, 0, false, true, drv::CURVE_LINEAR);
+	run("4chips", 4, RATE_48K, 0, false);
+	run("parts", 4, RATE_48K, 0, false, false, 0, PARTS);   // must add up to 4chips'
+	run("hq", 2, RATE_48K, HQ_PHASE | HQ_ENVELOPE | HQ_MODULATION, false);
+	run("partshq", 2, RATE_48K, HQ_PHASE | HQ_ENVELOPE | HQ_MODULATION, false, false, 0, PARTS);   // ... hq's
+	run("96k", 2, RATE_96K, 0, false);
+	run("parts96k", 2, RATE_96K, 0, false, false, 0, PARTS);   // ... 96k's
 	puts_("events "); dec(nev); putc_('\n');
 #endif
 	return 0;

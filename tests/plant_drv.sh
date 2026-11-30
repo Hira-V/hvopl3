@@ -66,4 +66,13 @@ try "GS drums: kept over a reset" 's/for (auto \&r : map) { r.pitch = 0;/for (au
 try "GS drums: Reset All Controllers keeps the NRPN" 's/c.nrpn = 0; c.nrpn_msb = c.nrpn_lsb = 127;$/c.nrpn = c.nrpn;/'
 try "models: GENERIC's attenuations scaled, not added" 's/const uint32_t a = M.comb == 4 ? av + ac :/const uint32_t a = M.comb == 9 ? av + ac :/'
 try "models: NATIVE not a model (the default curve)" 's/return curve >= CURVE_DMX \&\& curve <= CURVE_NATIVE; }/return curve >= CURVE_DMX \&\& curve <= CURVE_GENERIC; }/'
+# render_parts (t_drv's t_parts)
+try "parts: a channel's part set when its note is assigned, not started" 's/s.midi = uint8_t(mc); s.note = uint8_t(note);/s.midi = uint8_t(mc); s.part = uint8_t(mc); s.note = uint8_t(note);/'
+try "parts: the part never set" 's/^\ts.part = s.midi;/\t(void)0;/'
+try "parts: only the sounding channels' parts" 's/for (uint32_t ch = 0; ch < CHANNELS; ++ch) used |= 1u << sl\[ch\].part;/for (uint32_t ch = 0; ch < CHANNELS; ++ch) if (d.chips[k].active >> ch \& 1) used |= 1u << sl[ch].part;/'
+try "parts: each part to the output before its own" 's/? idx\[sl\[ch\].part\] : 0;/? idx[sl[ch].part] - 1 : 0;/'
+try "parts: a chip not split" 's/} else if (d.part_mask) {/} else if (false) {/'
+try "parts: the parts not cleared" 's/if (!p.add_dry) memset(p.dry/if (false) memset(p.dry/'
+try "parts: the mask's bits past the port's kept" 's/^\tmask \&= (1u << MIDI_CHANNELS) - 1;/\t(void)0;/'
+try "parts: the main output's offset for the parts" 's/outs\[nout++\] = shifted(d.parts\[p\], at);/outs[nout++] = shifted(d.parts[p], 0);/'
 rm -rf $T; exit $bad

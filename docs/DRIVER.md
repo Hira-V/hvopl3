@@ -8,7 +8,8 @@ not imitate any existing driver.
 It is optional. The chip library does not depend on it: a program that wants only the chip compiles
 only `src/hvopl3.cpp`. Nothing in `drv/` depends on anything outside this repository.
 
-This document covers the API and every policy the driver chose. Section 11 has its measured speed.
+This document covers the API and every policy the driver chose. Section 11 is about parts out on their
+own outputs, section 12 has the measured speed.
 
 ## 1. Building
 
@@ -33,9 +34,9 @@ it follows it (slot indices reach 576, in 16 bits), and `init`/`configure` clamp
 
 | `HVOPL3_DRV_MAX_CHIPS` | `sizeof(Driver)`, A25 | 64-bit host |
 |---|---|---|
-| 4 | 7,836 | 8,728 |
-| 16 | 21,012 | 24,496 |
-| 32 (default) | 38,580 | 45,520 |
+| 4 | 9,188 | 10,088 |
+| 16 | 22,364 | 25,856 |
+| 32 (default) | 39,932 | 46,880 |
 
 All state lives in three caller-owned things: the `Driver` (above), the bank `Pool` (4.3 KB a bank),
 and the `Chip`s. On the A25 the code is about 22 KB and the
@@ -99,6 +100,7 @@ flag.
 | `send(drv, frame, msg, len)` | A complete MIDI message, or a SysEx `F0 ... F7`, at a frame of the next block. False if the queue (256) is full: render, then send again. Malformed and unknown messages are consumed |
 | `send3(drv, frame, status, a, b)` | The same, from bytes |
 | `render(drv, out, frames)` | Direct mode: the block, every chip summed into `out`. Returns `SOUNDED` if any chip made sound |
+| `render_parts(drv, out, mask, parts, frames)` | `render`, with the MIDI channels in `mask` on their own outputs, `parts[channel]` (section 11) |
 | `render_stream(drv, records, capacity, count, frames)` | Stream mode: the block as HVO2 records (section 10). Returns the frames done |
 | `stream_reserve(drv)`, `chip_flags(drv)` | The least `capacity`, and the flags `hvopl3::play` must replay with (the chips') |
 | `set_percussion(drv, channel, on)` | The host's percussion flag: 1 on, 0 off, -1 back to MIDI's (section 5) |
@@ -115,7 +117,7 @@ The C ABI has the same calls on caller-allocated memory: `hvopl3_drv_size()`,
 `hvopl3_drv_config_size()`, `hvopl3_drv_default_config()`, `hvopl3_drv_pool_bytes()`,
 `hvopl3_drv_pool_init()`, `hvopl3_drv_load_wopl()`, `hvopl3_drv_set_levels()`, `hvopl3_drv_init()`,
 `hvopl3_drv_configure()`, `hvopl3_drv_update()`, `hvopl3_drv_set_percussion()`, `hvopl3_drv_send()`, `hvopl3_drv_render()`,
-`hvopl3_drv_render_stream()`, `hvopl3_drv_reset()`, `hvopl3_drv_panic()`. `KitLevels` is laid out as
+`hvopl3_drv_render_parts()`, `hvopl3_drv_render_stream()`, `hvopl3_drv_reset()`, `hvopl3_drv_panic()`. `KitLevels` is laid out as
 `{uint8_t kit; int8_t levels[128];}`, so a C table of that shape can be passed as it is.
 
 ## 3. Time and the control period
@@ -504,7 +506,71 @@ blocks split by a small buffer.
   messages stay queued. The caller sends the records, then calls again for the rest of the block. A
   buffer under the reserve gets no progress at all.
 
-## 11. Speed
+## 11. Parts out on their own
+
+`render_parts(drv, out, mask, parts, frames)` renders the block as `render` does, but the MIDI channels in
+`mask` come out on outputs of their own: bit p is channel p (0 to 15), and `parts[p]` gets everything
+channel p plays. The other channels go to `out`. `parts` is an array of 16 `Output`s indexed by channel;
+only those in `mask` are read. The driver has one port of 16 channels, so bits 16 and up are ignored. A host
+that wants the drums on a bus of their own passes `mask = 1 << 9`.
+
+```cpp
+static int32_t dry[2 * 480], rev[2 * 480], cho[2 * 480], drums[2 * 480];
+hvopl3::Output parts[hvopl3::drv::MIDI_CHANNELS] = {};
+parts[9] = {drums, nullptr, nullptr, false};          // dry on its own; its sends stay in the main buses
+const hvopl3::Output out = {dry, rev, cho, false};
+hvopl3::drv::render_parts(drv, out, 1u << 9, parts, 480);
+```
+
+- **Format.** Every output is `render`'s: stereo interleaved `int32_t`, its dry block written (or added
+  to, with its own `add_dry`), its buses added to. A part whose `rev` or `cho` is null sends to `out`'s,
+  so drums can leave dry on their own while their reverb stays in the main reverb. The buses are made only
+  when `out` has them.
+- **What a part's output carries.** A chip channel belongs to one part at a time: the part whose note
+  last started on it. A note starts when its registers are written: at its message's frame, or, for a
+  stolen voice, at the control period after the cut (section 6). From that sample the channel's sound,
+  sends included, is the new part's; until then the stolen voice's cut is still its old part's. A 4-op
+  voice goes with its pair's first channel; each half of a pseudo-4-op voice is a channel of its own, both
+  the note's part. The driver never uses rhythm mode (section 8); the chip itself routes rhythm mode's
+  voices by channel (bass drum 6, hi-hat and snare 7, tom and cymbal 8), for hosts that drive it directly.
+- **The sum is exact.** `out` plus every part's output is `render`'s output, bit for bit, dry and both
+  buses, at every sample, clipped or not. Each chip renders with `hvopl3::render_split`: in the order `out`,
+  then the parts by channel, an output gets the mix's rounding of the sums so far less the rounding of the
+  sums before it. So a part's output is exactly 0 wherever its voices make nothing, and otherwise within one
+  unit (of the 16-bit scale) a chip of its own voices' sum rounded alone; `out`, first, is exactly its own
+  voices' sum rounded. Where a chip's total dry output clips (16 bits, unless `NO_CLIP`), the clip's
+  correction is in `out`: only there does `out` hold anything of a part. A host that processes parts apart
+  should run the chips with `NO_CLIP` (`Config::chip_flags`).
+- **The mask is the block's.** It applies from the block's first frame. A voice sounding across a change
+  moves to or from its part's output at that frame, no sample lost or doubled (the sum still holds). To
+  move a part with no step in either output, change the mask while the part is silent, or crossfade in the
+  host. As with `render`, the samples do not depend on the block sizes.
+- **Mask 0** is `render`, exactly, and no part is touched. In stream mode `render_parts` does nothing and
+  returns 0, as `render`: HVO2 records have no routing (a host replaying a stream can route with
+  `hvopl3::render_split` itself).
+- **C ABI:** `hvopl3_drv_render_parts(drv, dry, rev, cho, add_dry, mask, part_dry, part_rev, part_cho,
+  frames)`: three arrays of 16 pointers by channel (`part_dry[p]` for every p in the mask; `part_rev` or
+  `part_cho` null, or an entry null: that part sends to the main buses), `add_dry` for every output.
+
+**Cost.** When it is not used, none: `render`'s path is the one it was, and its samples and digests are
+unchanged (`bench/a25/drv.sh`, `bench/vec/drv.sh`). When used, a chip with a part on it mixes its voices one
+row at a time by the mix's generic path (on the A25 its slow form, on RVV no lanes across voices), and
+writes each output twice (its rounding in, the next one's out). Measured on the A25 (section 12):
+
+| The test song (`tests/song.hpp`, 8 s) | Driver | Chips | Total | Against `render` |
+|---|---|---|---|---|
+| 1 chip, `render` | 60 | 1,039 | 1,099 | |
+| 1 chip, `render_parts`, 3 parts out (channels 1, 4, 10) | 138 | 2,274 | 2,412 | 2.19x |
+| 4 chips, `render` | 102 | 3,488 | 3,590 | |
+| 4 chips, `render_parts`, the same 3 parts | 200 | 8,159 | 8,359 | 2.33x |
+
+Instructions a 48 kHz frame under rv32emu (`bench/a25/drv.sh`: `1parts`, `4parts`). With the feature unused
+the counts are the ones before it, to the instruction (`render`'s object code is the same). Most of the cost
+is the A25's mix: `render` mixes with the Andes DSP passes, `render_split` row by row on the slow form of the
+mix (exact, the same bits), and each output is written twice. A DSP form of the split mix would take much of
+that back; it is not built.
+
+## 12. Speed
 
 **The A25** (Hira-V's emulator, which counts instructions; the Tang's flags), with DMXOPL3:
 
@@ -529,7 +595,7 @@ glide) are touched at the control period.
 
 On the host (`tools/build/render_opl3`), songs render at 0.6-1% of one core with two chips.
 
-## 12. Tests
+## 13. Tests
 
 ```sh
 make -C tests              # t_ext (the chip), t_drv (the driver), t_drv_asan (under sanitizers), t_drv4 (HVOPL3_DRV_MAX_CHIPS=4)
@@ -554,7 +620,11 @@ make -C tools && tools/build/render_opl3 [--levels gm_levels.inc] [--chips N] ..
 - the returning note: 2-op, 4-op and pseudo-4-op voices keyed again from their level, and the cases that are not;
 - a released voice freed when the chip says it is inaudible, and cut then;
 - every volume model at 336 measured single-input points exactly, and at 226 combined points where it agrees with the measurements;
-- GS's per-drum settings: each, on a sounding note, map 2 apart, the reset rules.
+- GS's per-drum settings: each, on a sounding note, map 2 apart, the reset rules;
+- parts out on their own: main and parts add up to `render`'s samples on 1 to 4 chips, at 96 kHz, in high
+  quality, clipped and with hard pan, the mask changing every block; a part routed out is exactly absent
+  from main and within a unit of its own render (exactly it once alone); the mask's rule at block starts;
+  a stolen voice's cut stays with its old part; the same samples in any block size; mask 0 is `render`.
 
 `tools/build/render_opl3` (`make -C tools`) renders a Standard MIDI File given on its command line to a
 WAV, for listening. It is built on `tools/render/`, the same host as hvyxg's `render_yxg` (a copy of

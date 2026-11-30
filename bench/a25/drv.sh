@@ -25,12 +25,12 @@ build() { # name, extra flags
   $CX $FL -nostdlib -nostartfiles -T link.ld -Wl,--no-relax $REPO/emu/tests/crt0.S $B/bank.S $B/$1.drv_digest.o $B/$1.hvopl3.o $B/$1.hvopl3_drv.o -o $B/$1.elf || exit 1
 }
 build digest ""
-build count "-DHV_COUNT -DHVOPL3_DRV_CHIP_RENDER=bench_chip_render"
+build count "-DHV_COUNT -DHVOPL3_DRV_CHIP_RENDER=bench_chip_render -DHVOPL3_DRV_CHIP_RENDER_SPLIT=bench_chip_render_split"
 h=$($B/host $BANK | tr '\n' ' ')
-e=$($REPO/emu/rv32emu --quiet --max-seconds ${EMU_SECS:-3000} $B/digest.elf 2>&1 | tr -d '\r' | grep -E '^(1chip|4chips|stream|96k|hq|hard|events) ' | tr '\n' ' ')
+e=$($REPO/emu/rv32emu --quiet --max-seconds ${EMU_SECS:-3000} $B/digest.elf 2>&1 | tr -d '\r' | grep -E '^(1chip|4chips|stream|96k|hq|hard|events|parts|partshq|parts96k) ' | tr '\n' ' ')
 if if [ -n "$EVENTS" ]; then
   printf '.section .rodata\n.balign 4\n.globl events_bin\n.globl events_end\nevents_bin:\n.incbin "%s"\nevents_end:\n' $(cd $(dirname $EVENTS) && pwd)/$(basename $EVENTS) > $B/events.S
-  $CX $FL -DHV_COUNT -DHV_EVENTS -DHVOPL3_DRV_CHIP_RENDER=bench_chip_render -c ../drv_digest.cpp -o $B/ev.drv_digest.o || exit 1
+  $CX $FL -DHV_COUNT -DHV_EVENTS -DHVOPL3_DRV_CHIP_RENDER=bench_chip_render -DHVOPL3_DRV_CHIP_RENDER_SPLIT=bench_chip_render_split -c ../drv_digest.cpp -o $B/ev.drv_digest.o || exit 1
   $CX $FL -nostdlib -nostartfiles -T link.ld -Wl,--no-relax $REPO/emu/tests/crt0.S $B/bank.S $B/events.S $B/ev.drv_digest.o $B/count.hvopl3.o $B/count.hvopl3_drv.o -o $B/ev.elf || exit 1
   echo "$(basename $EVENTS):"; $REPO/emu/rv32emu --quiet --max-seconds ${EMU_SECS:-3000} $B/ev.elf 2>&1 | tr -d '\r' | grep insns
 fi
@@ -38,7 +38,7 @@ fi
 $REPO/emu/rv32emu --quiet --max-seconds ${EMU_SECS:-3000} $B/count.elf 2>&1 | tr -d '\r' | grep insns
 if [ -n "$EVENTS" ]; then
   printf '.section .rodata\n.balign 4\n.globl events_bin\n.globl events_end\nevents_bin:\n.incbin "%s"\nevents_end:\n' $(cd $(dirname $EVENTS) && pwd)/$(basename $EVENTS) > $B/events.S
-  $CX $FL -DHV_COUNT -DHV_EVENTS -DHVOPL3_DRV_CHIP_RENDER=bench_chip_render -c ../drv_digest.cpp -o $B/ev.drv_digest.o || exit 1
+  $CX $FL -DHV_COUNT -DHV_EVENTS -DHVOPL3_DRV_CHIP_RENDER=bench_chip_render -DHVOPL3_DRV_CHIP_RENDER_SPLIT=bench_chip_render_split -c ../drv_digest.cpp -o $B/ev.drv_digest.o || exit 1
   $CX $FL -nostdlib -nostartfiles -T link.ld -Wl,--no-relax $REPO/emu/tests/crt0.S $B/bank.S $B/events.S $B/ev.drv_digest.o $B/count.hvopl3.o $B/count.hvopl3_drv.o -o $B/ev.elf || exit 1
   echo "$(basename $EVENTS):"; $REPO/emu/rv32emu --quiet --max-seconds ${EMU_SECS:-3000} $B/ev.elf 2>&1 | tr -d '\r' | grep insns
 fi

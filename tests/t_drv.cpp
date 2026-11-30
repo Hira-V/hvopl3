@@ -1009,6 +1009,170 @@ static void t_stream() {
 	CHECK(render(d, o, 64) == 0, "render in stream mode");
 }
 
+// ---- parts out on their own (render_parts) ----
+// The stream through render_parts in blocks of `bs`, block b's mask masks[b % size]; a part gets its own buses
+// when `part_buses` has its bit (else it sends to the main ones). main[3] and part[16][3]: dry, reverb, chorus.
+static void play_parts(const std::vector<Timed> &ev, uint32_t frames, uint32_t bs, const Config &c, const std::vector<uint32_t> &masks,
+                       uint32_t part_buses, std::vector<int32_t> main[3], std::vector<std::vector<int32_t>> part[3]) {
+	init(d, *pool, chips, c);
+	const uint32_t scale = c.rate == RATE_96K ? 2 : 1, n2 = 2 * frames * scale;
+	for (int b = 0; b < 3; ++b) { main[b].assign(n2, 0); part[b].assign(16, std::vector<int32_t>(n2, 0)); }
+	size_t e = 0;
+	for (uint32_t t = 0, blkn = 0; t < frames * scale; ++blkn) {
+		const uint32_t n = std::min(bs, frames * scale - t);
+		while (e < ev.size() && ev[e].at * scale < t + n) { CHECK(send(d, ev[e].at * scale - t, ev[e].m, ev[e].n), "queue"); ++e; }
+		Output parts[16];
+		for (uint32_t p = 0; p < 16; ++p) {
+			const bool own = part_buses >> p & 1;
+			parts[p] = Output{&part[0][p][2 * t], own ? &part[1][p][2 * t] : nullptr, own ? &part[2][p][2 * t] : nullptr, false};
+		}
+		const Output o = {&main[0][2 * t], &main[1][2 * t], &main[2][2 * t], false};
+		const uint32_t mask = masks[blkn % masks.size()];
+		for (uint32_t p = 0; p < 16; ++p) if (mask >> p & 1) for (uint32_t i = 0; i < 2 * n; ++i) part[0][p][2 * t + i] = 0x7777;   // written, not added to
+		render_parts(d, o, mask, parts, n);
+		t += n;
+	}
+}
+// main + every part, against render()'s: the number of samples that differ, dry and buses
+static uint32_t parts_off(const std::vector<int32_t> ref[3], const std::vector<int32_t> main[3], const std::vector<std::vector<int32_t>> part[3]) {
+	uint32_t bad = 0;
+	for (int b = 0; b < 3; ++b)
+		for (size_t i = 0; i < ref[b].size(); ++i) {
+			int64_t s = main[b][i];
+			for (uint32_t p = 0; p < 16; ++p) s += part[b][p][i];
+			bad += s != ref[b][i];
+		}
+	return bad;
+}
+static Patch tone(uint8_t mul, uint8_t rr = 0x0F) { Patch p = sine(); p.op[1].r20 = uint8_t(0x20 | mul); p.op[1].r80 = rr; return p; }
+static void t_parts() {
+	gm_pool();
+	// 1. the sum: main and the parts add up to render()'s samples, bit for bit, on 1 to 4 chips, at 96 kHz, in
+	// high quality, clipped or not, with hard pan; the mask changing from block to block, every part out at once
+	{
+		const uint32_t F = 24000;
+		const auto ev = stream_of(4321, F, 120);
+		struct K { uint32_t chips; Rate rate; uint32_t flags; bool hard; uint32_t bs; };
+		const K ks[] = {{1, RATE_48K, 0, false, 480}, {4, RATE_48K, 0, false, 333}, {2, RATE_96K, 0, false, 480},
+		                {3, RATE_48K, HQ_PHASE | HQ_ENVELOPE | HQ_MODULATION, false, 256}, {1, RATE_48K, NO_CLIP, true, 7}};
+		const std::vector<uint32_t> masks = {1u << 9, 0x0F0F, 0, 0xFFFF, 1, 0x1234, 0xFFFF0200};
+		std::vector<int32_t> ref[3], main[3];
+		std::vector<std::vector<int32_t>> part[3];
+		for (const K &k : ks) {
+			Config c = cfg1(k.chips); c.rate = k.rate; c.chip_flags = k.flags; c.hard_pan = k.hard;
+			play_stream(ev, F, k.bs, c, false, 0, ref);
+			CHECK(energy(ref[0]) > 0 && energy(ref[1]) > 0 && energy(ref[2]) > 0, "the stream sounds");
+			play_parts(ev, F, k.bs, c, masks, 0x00FF, main, part);
+			CHECK(parts_off(ref, main, part) == 0, "%u chips, %u Hz, flags %u: main and parts add up to render(): %u samples off",
+			      k.chips, uint32_t(k.rate), k.flags, parts_off(ref, main, part));
+			uint64_t pe = 0; for (uint32_t p = 0; p < 16; ++p) pe += energy(part[0][p]) + energy(part[1][p]);
+			CHECK(pe > 0, "the parts sound");
+			// every part out: the main dry output silent (no clip there: NO_CLIP), the main buses only the parts' sends
+			if (k.flags & NO_CLIP) {
+				play_parts(ev, F, k.bs, c, {0xFFFF}, 0xFFFF, main, part);
+				CHECK(energy(main[0]) == 0 && energy(main[1]) == 0 && energy(main[2]) == 0 && parts_off(ref, main, part) == 0, "every part out: main silent");
+			}
+		}
+		// mask 0 is render(), and the parts are not touched
+		Config c = cfg1(2);
+		play_stream(ev, F, 480, c, false, 0, ref);
+		play_parts(ev, F, 480, c, {0}, 0xFFFF, main, part);
+		uint64_t pe = 0; for (uint32_t p = 0; p < 16; ++p) pe += energy(part[0][p]);
+		CHECK(main[0] == ref[0] && main[1] == ref[1] && main[2] == ref[2] && pe == 0, "mask 0: render()'s samples");
+		// the same samples in any block size
+		std::vector<int32_t> m2[3];
+		std::vector<std::vector<int32_t>> p2[3];
+		play_parts(ev, F, 480, c, {0x0F0F}, 0x00FF, main, part);
+		for (uint32_t bs : {1u, 64u, 4000u}) {
+			play_parts(ev, F, bs, c, {0x0F0F}, 0x00FF, m2, p2);
+			bool same = true;
+			for (int b = 0; b < 3; ++b) { same &= m2[b] == main[b]; for (uint32_t p = 0; p < 16; ++p) same &= p2[b][p] == part[b][p]; }
+			CHECK(same, "blocks of %u: the samples of blocks of 480, every output", bs);
+		}
+	}
+	// 2. a part routed out: silent in main, present in its own output. Channel 0's notes in main are exactly a
+	// render() of channel 0's notes alone; the drums' output is within one unit of a render() of the drums alone,
+	// and exactly it once channel 0 is silent (main is first: the drums' share is the rest)
+	{
+		pool_clear(*pool);
+		set_patch(*pool, false, 0, 0, 0, tone(1, 0x08));
+		set_patch(*pool, true, 0, 0, 36, tone(3, 0x05));
+		set_patch(*pool, true, 0, 0, 38, tone(5, 0x05));
+		const uint32_t F = 24000;
+		std::vector<Timed> mel, drm, both;
+		for (uint32_t i = 0; i < 6; ++i) {
+			mel.push_back({500 + 1500 * i, {0x90, uint8_t(60 + 3 * i), 100}, 3}); mel.push_back({1400 + 1500 * i, {0x80, uint8_t(60 + 3 * i), 0}, 3});
+		}
+		for (uint32_t i = 0; i < 20; ++i) {
+			drm.push_back({300 + 1100 * i, {0x99, uint8_t(i & 1 ? 38 : 36), 110}, 3}); drm.push_back({700 + 1100 * i, {0x89, uint8_t(i & 1 ? 38 : 36), 0}, 3});
+		}
+		both = mel; both.insert(both.end(), drm.begin(), drm.end());
+		std::stable_sort(both.begin(), both.end(), [](const Timed &a, const Timed &b) { return a.at < b.at; });
+		Config c = cfg1(1); c.chip_flags = NO_CLIP;
+		std::vector<int32_t> solo_m[3], solo_d[3], main[3];
+		std::vector<std::vector<int32_t>> part[3];
+		play_stream(mel, F, 480, c, false, 0, solo_m);
+		play_stream(drm, F, 480, c, false, 0, solo_d);
+		play_parts(both, F, 480, c, {1u << 9}, 1u << 9, main, part);
+		CHECK(main[0] == solo_m[0] && main[1] == solo_m[1] && main[2] == solo_m[2], "the drums routed out: main is channel 0 alone, exactly");
+		uint32_t far = 0, off_after = 0, nz = 0;
+		size_t quiet_from = solo_m[0].size();   // where channel 0 alone is silent from (its last note off at 8900)
+		while (quiet_from && !solo_m[0][quiet_from - 1] && !solo_m[1][quiet_from - 1] && !solo_m[2][quiet_from - 1]) --quiet_from;
+		CHECK(quiet_from < 2 * (F - 4000), "channel 0 silent well before the end: from frame %zu", quiet_from / 2);
+		for (int b = 0; b < 3; ++b)
+			for (size_t i = 0; i < solo_d[b].size(); ++i) {
+				const int32_t x = part[b][9][i] - solo_d[b][i];
+				far += x > 1 || x < -1;
+				off_after += i >= quiet_from && x != 0;
+				nz += part[b][9][i] != 0;
+			}
+		CHECK(far == 0 && off_after == 0 && nz > 0, "the drums' output: %u samples more than a unit off their own render, %u off once alone, %u sound", far, off_after, nz);
+		uint64_t other = 0; for (uint32_t p = 0; p < 16; ++p) if (p != 9) other += energy(part[0][p]);
+		CHECK(other == 0, "the other parts' outputs untouched");
+		// 3. the mask at a block's first frame (the rule: the next block): a held note on channel 3, blocks of 100
+		// frames; while the mask has 3, main is exactly 0 and part 3 holds render()'s samples; else main does
+		std::vector<Timed> held = {{50, {0x93, 64, 100}, 3}};
+		std::vector<int32_t> ref[3];
+		play_stream(held, 3000, 100, c, false, 0, ref);
+		const std::vector<uint32_t> ms = {0, 0, 1u << 3, 1u << 3, 0, 1u << 5, 1u << 3, 0xFFFF, 0, 1u << 3};
+		play_parts(held, 3000, 100, c, ms, 0, main, part);
+		uint32_t wrong = 0;
+		for (uint32_t t = 0; t < 3000; ++t) {
+			const bool out3 = ms[(t / 100) % ms.size()] >> 3 & 1;
+			for (uint32_t s = 0; s < 2; ++s) {
+				const size_t i = 2 * t + s;
+				wrong += out3 ? (main[0][i] != 0 || part[0][3][i] != ref[0][i]) : (main[0][i] != ref[0][i] || part[0][3][i] != 0);
+			}
+		}
+		CHECK(wrong == 0 && energy(ref[0]) > 0, "mask changes at block starts: %u samples in the wrong output", wrong);
+	}
+	// 4. a stolen voice's cut stays with its old part: one chip full of part 1's notes, then part 2's note steals
+	// one, cuts it and starts once it is silent. Part 2's output is exactly 0 until then; the cut is part 1's
+	{
+		pool_clear(*pool);
+		set_patch(*pool, false, 0, 0, 0, tone(1));
+		Config c = cfg1(1); c.chip_flags = NO_CLIP;
+		std::vector<Timed> ev;
+		for (uint8_t i = 0; i < 18; ++i) ev.push_back({0, {0x91, uint8_t(40 + i), 120}, 3});
+		ev.push_back({1000, {0x92, 90, 120}, 3});
+		std::vector<int32_t> ref[3], main[3];
+		std::vector<std::vector<int32_t>> part[3];
+		play_stream(ev, 4000, 480, c, false, 0, ref);
+		play_parts(ev, 4000, 480, c, {(1u << 1) | (1u << 2)}, 0, main, part);
+		CHECK(find_voice(2, 90) >= 0, "part 2's note took a voice");
+		uint32_t first = 0;
+		while (first < 4000 && !part[0][2][2 * first] && !part[0][2][2 * first + 1]) ++first;
+		CHECK(first > 1000 && first < 1000 + 4 * 64 + 64, "part 2 silent until its note starts after the cut: frame %u", first);
+		CHECK(parts_off(ref, main, part) == 0 && energy(main[0]) == 0, "the sum, main silent");
+	}
+	// stream mode: nothing (as render())
+	Config sc = cfg1(); sc.stream = true;
+	init(d, *pool, chips2, sc);
+	Output parts[16] = {};
+	const Output o = {D, nullptr, nullptr, false};
+	CHECK(render_parts(d, o, 1, parts, 64) == 0, "render_parts in stream mode");
+}
+
 // ---- the C ABI: the same driver on caller-allocated memory ----
 // The returning note: a Note On whose voice (channel, note, patch) still releases keys it again, its
 // envelope going on from where it was; not a cut voice, not another patch, not with `returning` off.
@@ -1294,6 +1458,15 @@ static void t_cabi() {
 	std::vector<uint32_t> rec(hvopl3::drv::stream_reserve(*static_cast<Driver *>(drvp)) + 64);
 	uint32_t cnt = 0;
 	CHECK(hvopl3_drv_render_stream(drvp, rec.data(), uint32_t(rec.size()), &cnt, 480) == 480 && cnt > 0, "the stream through the C ABI");
+	// render_parts: part 0 out, its notes there and not in main
+	reinterpret_cast<Config *>(cm.data())->stream = false;
+	hvopl3_drv_configure(drvp, chp, cm.data());
+	static int32_t pd0[2 * 480];
+	int32_t *pdry[16] = {}; pdry[0] = pd0;
+	CHECK(hvopl3_drv_send(drvp, 0, on_, 3) == 1, "send");
+	hvopl3_drv_render_parts(drvp, D, nullptr, nullptr, 0, 1, pdry, nullptr, nullptr, 480);
+	uint64_t em = 0, ep = 0; for (uint32_t i = 0; i < 960; ++i) { em += uint64_t(int64_t(D[i]) * D[i]); ep += uint64_t(int64_t(pd0[i]) * pd0[i]); }
+	CHECK(em == 0 && ep > 0, "render_parts through the C ABI: part 0 out of main");
 }
 
 int main(int argc, char **argv) {
@@ -1322,6 +1495,7 @@ int main(int argc, char **argv) {
 	t_inaudible_free();
 	t_models();
 	t_gs_drums();
+	t_parts();
 	t_cabi();
 	printf("t_drv: %d checks, %d failed\n", checks, fails);
 	return fails != 0;

@@ -13,12 +13,12 @@
 #include "hvopl3.hpp"
 
 #define HVOPL3_DRV_VERSION_MAJOR 0
-#define HVOPL3_DRV_VERSION_MINOR 5
+#define HVOPL3_DRV_VERSION_MINOR 6
 #define HVOPL3_DRV_VERSION_PATCH 0
 #define HVOPL3_DRV_VERSION_NUMBER (HVOPL3_DRV_VERSION_MAJOR * 10000 + HVOPL3_DRV_VERSION_MINOR * 100 + HVOPL3_DRV_VERSION_PATCH)
 
 // The most chips a Driver drives: a build option, 1..32 (default 32). Every array sized by it follows it
-// (on the A25 the Driver is 7.7 KB at 4, 20.5 KB at 16, 37.7 KB at 32: about 1.1 KB a chip).
+// (on the A25 the Driver is 9.0 KB at 4, 21.8 KB at 16, 39.0 KB at 32: about 0.8 KB a chip).
 #ifndef HVOPL3_DRV_MAX_CHIPS
 #define HVOPL3_DRV_MAX_CHIPS 32
 #endif
@@ -152,7 +152,8 @@ struct Slot {
 	const Patch *patch;      // pending: what to start
 	uint8_t half;            // pending: which half of the patch
 	uint8_t drum;            // a percussion channel's voice: 1 + its drum map (GS's per-drum settings); 0 not
-	uint8_t pad[2];
+	uint8_t part;            // the MIDI channel whose note the chip channel sounds (set as a note starts on it)
+	uint8_t pad;
 };
 
 struct Channel {
@@ -182,6 +183,8 @@ struct Driver {
 	uint32_t blk, pos, frames;
 	uint32_t done[MAX_CHIPS];
 	Output out;
+	const Output *parts;     // render_parts: the parts' outputs, by MIDI channel; part_mask the parts out on their own
+	uint32_t part_mask;
 	uint32_t *rec;
 	uint32_t rec_cap, rec_n, sounded;
 	uint8_t pending;         // init, reset, panic, at the next block's start
@@ -230,6 +233,14 @@ bool send3(Driver &, uint32_t offset, uint8_t status, uint8_t a, uint8_t b = 0);
 // Direct mode: the block, every chip summed into `out` (dry written, buses added to, as hvopl3::render).
 // Returns SOUNDED if any chip made sound.
 uint32_t render(Driver &, const Output &out, uint32_t frames);
+// Direct mode with parts out on their own: the MIDI channels in `mask` (bit p: channel p; one port, so bits 16
+// and up are ignored) make their sound into parts[p] instead of `out`; the others into `out`, as render().
+// `parts`: MIDI_CHANNELS outputs by channel, only those in `mask` read. Each output as render()'s: dry written
+// (or added to: its add_dry), buses added to; a part without its own buses sends to out's. A chip channel's
+// sound goes to the part whose note started on it, until another part's note starts there (a stolen voice's
+// cut stays with its old part). The outputs add up exactly to render()'s samples (hvopl3::render_split);
+// the mask is the block's, from its first frame. mask 0: render().
+uint32_t render_parts(Driver &, const Output &out, uint32_t mask, const Output *parts, uint32_t frames);
 // Stream mode: the block's HVO2 records (docs/TRACE-FORMAT.md) into `records`; replayed with hvopl3::play
 // they make render's samples. Returns the frames done: fewer than asked when the records would not fit
 // (send the records, then call again for the rest). `capacity` must be at least stream_reserve().
@@ -265,6 +276,9 @@ void hvopl3_drv_update(void *drv, void *chips, const void *config);
 void hvopl3_drv_set_percussion(void *drv, uint32_t channel, int on);
 int hvopl3_drv_send(void *drv, uint32_t offset, const uint8_t *msg, uint32_t len);
 uint32_t hvopl3_drv_render(void *drv, int32_t *dry, int32_t *rev, int32_t *cho, int add_dry, uint32_t frames);
+// render_parts: part_dry[p], part_rev[p], part_cho[p] channel p's (16 each; part_rev, part_cho or an entry null: out's)
+uint32_t hvopl3_drv_render_parts(void *drv, int32_t *dry, int32_t *rev, int32_t *cho, int add_dry, uint32_t mask,
+                                 int32_t *const *part_dry, int32_t *const *part_rev, int32_t *const *part_cho, uint32_t frames);
 uint32_t hvopl3_drv_render_stream(void *drv, uint32_t *records, uint32_t capacity, uint32_t *count, uint32_t frames);
 void hvopl3_drv_reset(void *drv);
 void hvopl3_drv_panic(void *drv);

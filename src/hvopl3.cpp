@@ -428,7 +428,7 @@ void apply_drum_keys(Chip &c) {
 	set_key(c, 17, 2, d & 0x02);
 }
 
-void lfo_update(Chip &c, uint32_t tick) {
+HV_INLINE void lfo_update(Chip &c, uint32_t tick) {   // inlined as when render() alone called it
 	const uint32_t t = tick + EG_LAG;       // the LFOs are not behind: only the envelope clock is
 	const uint32_t n = t % (210 * 64);
 	const uint32_t tri = n < 105 * 64 ? n : 210 * 64 + 63 - n;
@@ -1518,6 +1518,143 @@ uint32_t render(Chip &c, const Output &o, uint32_t frames) {
 	return res;
 }
 
+// ---- render() split by channel (render_split) ------------------------------------------------------
+//
+// The voices as render() makes them, every row into the same sums, but a group at a time (the channels of
+// one output), in the outputs' order. After each group the sums are rounded as the mix rounds them (R: dry
+// Q12, buses Q14, the slow path's high parts too); the group's output gets R and the next group's output -R,
+// so each output ends with R less the R before it: round(S_0 + .. + S_g) - round(S_0 + .. + S_g-1). They add
+// up to the last R, render()'s samples before its clip, whose correction goes to the first output. A group
+// whose voices made nothing at a sample adds 0 there. Rows one at a time, by the generic path (no lanes; on
+// the A25 the slow mix): the mix's definition, so the bits of every target.
+
+// sign x R into an output: its dry, and each bus with sums (an output without that bus: the first output's)
+static void split_emit(const Chip &c, const Output &to, const Output &first, uint32_t off, uint32_t bus, uint32_t n, bool fast, int32_t sign) {
+	int32_t *dry = to.dry + 2 * off;
+	if (fast) {
+		for (uint32_t j = 0; j < n; ++j) {
+			dry[2 * j] += sign * ((c.acc_l[j] + 2048) >> 12);
+			dry[2 * j + 1] += sign * ((c.acc_r[j] + 2048) >> 12);
+		}
+	} else {
+		for (uint32_t j = 0; j < n; ++j) {
+			dry[2 * j] += sign * (c.mix_hi[0][j] + ((c.acc_l[j] + 2048) >> 12));
+			dry[2 * j + 1] += sign * (c.mix_hi[1][j] + ((c.acc_r[j] + 2048) >> 12));
+		}
+	}
+	for (uint32_t k = 0; k < 2; ++k) {
+		if (!(bus >> k & 1)) continue;
+		int32_t *b = k ? to.cho : to.rev;
+		if (!b) b = k ? first.cho : first.rev;
+		b += 2 * off;
+		const int32_t *bl = c.bus_acc[2 * k], *br = c.bus_acc[2 * k + 1];
+		if (fast) {
+			for (uint32_t j = 0; j < n; ++j) { b[2 * j] += sign * ((bl[j] + 8192) >> 14); b[2 * j + 1] += sign * ((br[j] + 8192) >> 14); }
+		} else {
+			const int32_t *hl = c.mix_hi[2 + 2 * k], *hr = c.mix_hi[3 + 2 * k];
+			for (uint32_t j = 0; j < n; ++j) { b[2 * j] += sign * slow_q14(hl[j], bl[j]); b[2 * j + 1] += sign * slow_q14(hr[j], br[j]); }
+		}
+	}
+}
+// The clip's correction (render()'s clipped total less the unclipped one) into the first output's dry.
+static void split_clip(const Chip &c, int32_t *dry, uint32_t n, bool fast) {
+	for (uint32_t j = 0; j < n; ++j) {
+		const int32_t l = (fast ? 0 : c.mix_hi[0][j]) + ((c.acc_l[j] + 2048) >> 12), r = (fast ? 0 : c.mix_hi[1][j]) + ((c.acc_r[j] + 2048) >> 12);
+		dry[2 * j] += clip16(l) - l;
+		dry[2 * j + 1] += clip16(r) - r;
+	}
+}
+
+uint32_t render_split(Chip &c, const Output *outs, uint32_t nout, const uint8_t *route, uint32_t frames) {
+	if (!nout) return 0;
+	// the outputs that have channels, in order, and each one's channels
+	uint8_t grp[CHANNELS], order[CHANNELS];
+	uint32_t gmask[CHANNELS], norder = 0;
+	for (uint32_t ch = 0; ch < CHANNELS; ++ch) {
+		const uint8_t g = route && route[ch] < nout ? route[ch] : 0;
+		grp[ch] = g;
+		uint32_t x = 0;
+		while (x < norder && order[x] < g) ++x;
+		if (x == norder || order[x] != g) {
+			for (uint32_t y = norder; y > x; --y) { order[y] = order[y - 1]; gmask[y] = gmask[y - 1]; }
+			order[x] = g; gmask[x] = 0; ++norder;
+		}
+		gmask[x] |= 1u << ch;
+	}
+	for (uint32_t g = 1; g < nout; ++g) if (!outs[g].add_dry) memset(outs[g].dry, 0, frames * 2 * sizeof(int32_t));
+	if (norder == 1 && order[0] == 0) return render(c, outs[0], frames);   // every channel to the first output
+	const Output &o0 = outs[0];
+	if (!o0.add_dry) memset(o0.dry, 0, frames * 2 * sizeof(int32_t));
+	HV_LANES_STALE(c);   // the lanes are not used here: what they keep goes stale
+	const bool clip = !(c.flags & NO_CLIP);
+	uint32_t res = 0, off = 0;
+	if (c.key_dirty[0] | c.key_dirty[1]) apply_keys(c);
+	while (off < frames) {
+		uint32_t n = frames - off;
+		if (!c.active) {
+			advance_time(c, n);
+			off += n;
+			continue;
+		}
+		if (n > BLOCK) n = BLOCK;
+		if ((c.am_chans | c.vib_chans) & c.active) {
+			const uint32_t t = ticks_before(c, c.now);
+			if (int32_t(t - c.lfo_next) >= 0) lfo_update(c, t);
+			const uint32_t s = samples_before(c, c.now, c.lfo_next);
+			const uint32_t s1 = s ? s : 1;
+			if (s1 < n) n = s1;
+		}
+		bool any = false;
+		uint32_t bus = 0;
+#ifdef HV_DSP
+		const bool fast = false;   // the A25's fast mix makes every row at once; its slow one gives the same bits
+#else
+		const bool fast = mix_fast(c, o0, c.active);
+#endif
+		const uint32_t act = c.active;
+		const bool rhy = c.kind[7] == K_RHY && (act >> 7 & 1);
+		// the rhythm pair's rows (7: hi-hat and snare, 8: tom and cymbal) are made together, at the first of
+		// their outputs; the other output's row waits in mono[1], which no other voice uses
+		uint32_t live[CHANNELS], nlive = 0;
+		for (uint32_t x = 0; x < norder; ++x)
+			if ((gmask[x] & act) || (rhy && (gmask[x] >> 8 & 1))) live[nlive++] = x;
+		bool rhy_made = false, rhy_sounded = false;
+		for (uint32_t i = 0; i < nlive; ++i) {
+			const uint32_t x = live[i], g = order[x];
+			for (uint32_t m = gmask[x] & act & ~(rhy ? 1u << 7 : 0u); m; m &= m - 1) {   // voice_render's steps (it stays render's alone)
+				const uint32_t ch = lowest_bit(m);
+				if (!voice_fill(c, ch, c.mono[0], c.mono[1], n, 0, false)) continue;
+				acc_begin(c, n, any, fast);
+				mix_in(c, o0, ch, c.mono[0], n, bus, fast);
+			}
+			if (rhy && (grp[7] == g || grp[8] == g)) {
+				if (!rhy_made) {
+					const bool first7 = grp[7] == g;
+					int16_t *r7 = first7 ? c.mono[0] : c.mono[1], *r8 = first7 ? c.mono[1] : c.mono[0];
+					rhy_made = true;
+					rhy_sounded = voice_fill(c, 7, r7, r8, n, 0, false);
+					if (rhy_sounded) {
+						acc_begin(c, n, any, fast);
+						if (grp[7] == g) mix_in(c, o0, 7, r7, n, bus, fast);
+						if (grp[8] == g) mix_in(c, o0, 8, r8, n, bus, fast);
+					}
+				} else if (rhy_sounded) {
+					acc_begin(c, n, any, fast);
+					mix_in(c, o0, grp[7] == g ? 7 : 8, c.mono[1], n, bus, fast);
+				}
+			}
+			if (!any) continue;   // nothing yet: every R so far 0
+			split_emit(c, outs[g], o0, off, bus, n, fast, 1);
+			if (i + 1 < nlive) split_emit(c, outs[order[live[i + 1]]], o0, off, bus, n, fast, -1);
+			else if (clip) split_clip(c, o0.dry + 2 * off, n, fast);
+		}
+		if (any || bus) res = SOUNDED;
+		advance_time(c, n);
+		off += n;
+	}
+	return res;
+}
+
 uint32_t play(Chip *chips, uint32_t nchips, const uint32_t *records, size_t count, const Output &o, Rate rate, uint32_t flags) {
 	// HVO2 records (docs/TRACE-FORMAT.md): the chip's two low bits in 5..4 and three high bits in 31..29,
 	// SENDS' chorus in 14..11 and 25..23, RUN's bit 22 for frames at the replay's own rate
@@ -1600,5 +1737,11 @@ int hvopl3_inaudible(const void *c, uint32_t ch) { return hvopl3::inaudible(*sta
 uint32_t hvopl3_render(void *c, int32_t *d, int32_t *r, int32_t *s, int add, uint32_t n) {
 	const hvopl3::Output o = {d, r, s, add != 0};
 	return hvopl3::render(*static_cast<hvopl3::Chip *>(c), o, n);
+}
+uint32_t hvopl3_render_split(void *c, int32_t *const *d, int32_t *const *r, int32_t *const *s, int add, uint32_t n, const uint8_t *route, uint32_t frames) {
+	hvopl3::Output o[hvopl3::CHANNELS + 1];
+	if (n > hvopl3::CHANNELS + 1) n = hvopl3::CHANNELS + 1;
+	for (uint32_t i = 0; i < n; ++i) o[i] = hvopl3::Output{d[i], r ? r[i] : nullptr, s ? s[i] : nullptr, add != 0};
+	return hvopl3::render_split(*static_cast<hvopl3::Chip *>(c), o, n, route, frames);
 }
 }

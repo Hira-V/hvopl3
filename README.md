@@ -90,10 +90,11 @@ In `src/hvopl3.hpp`, namespace `hvopl3`:
 | `set_gain(chip, channel, level)` | Gain in 0.75 dB steps, -32 to +32 |
 | `set_flags(chip, flags)` | High-quality and output flags (below) |
 | `render(chip, output, frames)` | Render frames into the dry output (written, or added to) and the buses (added to). Returns `SOUNDED` if any voice made sound |
+| `render_split(chip, outputs, n, route, frames)` | The same, each channel to the output `route` gives it; the outputs add up exactly to `render`'s ([DESIGN.md](docs/DESIGN.md)) |
 | `play(chips, n, records, count, output, rate, flags)` | Replay an [HVO2](docs/TRACE-FORMAT.md) command stream into up to 32 chips |
 | `advance(chip, frames)` | Keys and envelopes without samples: a shadow of a chip elsewhere |
 | `inaudible(chip, channel)` | True when a released voice can make no more sound (its heard operators 72 dB down): free it early |
-| `version()`, `version_string()` | The compiled library's version, e.g. `0.12.1` |
+| `version()`, `version_string()` | The compiled library's version, e.g. `0.13.0` |
 
 | Flag | |
 |---|---|
@@ -106,8 +107,8 @@ In `src/hvopl3.hpp`, namespace `hvopl3`:
 A C ABI covers the same calls (`hvopl3_init`, `hvopl3_write`, `hvopl3_render`, ...), with
 `hvopl3_chip_size()` for callers that allocate the state themselves.
 
-The header's version is in `HVOPL3_VERSION` (`"0.12.1"`), `HVOPL3_VERSION_MAJOR`, `_MINOR`, `_PATCH`
-and `HVOPL3_VERSION_NUMBER` (`1201`, ordered as an integer). Comparing `HVOPL3_VERSION_NUMBER`
+The header's version is in `HVOPL3_VERSION` (`"0.13.0"`), `HVOPL3_VERSION_MAJOR`, `_MINOR`, `_PATCH`
+and `HVOPL3_VERSION_NUMBER` (`1300`, ordered as an integer). Comparing `HVOPL3_VERSION_NUMBER`
 with `version()` detects a header used with a different build of the library.
 
 ## The MIDI driver: drv/
@@ -120,7 +121,8 @@ WOPL banks, and turns controllers into register writes and the mixer extensions.
 - percussion on any channel (GM2, GS, XG or the host);
 - sample-accurate timing, the same samples in any block size;
 - quiet voice stealing, and voices spread across the chips;
-- a command-stream mode that emits HVO2 records for chips elsewhere.
+- a command-stream mode that emits HVO2 records for chips elsewhere;
+- parts out on their own: chosen MIDI channels on outputs of their own, adding up exactly to the mix.
 
 Like the chip, it is freestanding, keeps its state in caller-owned structs, and gives the same
 samples on every target. On the A25 it costs 2-5% of the chips' own cost. DMXOPL3's General MIDI
@@ -179,8 +181,9 @@ A25), and counts instructions per frame: [docs/TESTING.md](docs/TESTING.md).
 
 ## Status
 
-0.12.1 documents `render_opl3`, the command-line renderer added in 0.12.0, and starts a changelog.
-The chip's and the driver's samples are unchanged from 0.11.0. Earlier releases: [CHANGELOG.md](CHANGELOG.md).
+0.13.0 (drv 0.6.0) adds parts out on their own: chosen MIDI channels on outputs of their own
+(`drv::render_parts`, on the chip's `render_split`), adding up exactly to the mix. The chip's and the
+driver's samples are unchanged from 0.11.0 where it is not used. Earlier releases: [CHANGELOG.md](CHANGELOG.md).
 
 Bit-exact on every target under emulation, in chip mode and in every high-quality mode. Cycle
 measurements on hardware boards are in progress. The C920 build is checked by compiling it, since

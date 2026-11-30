@@ -43,6 +43,7 @@ try "modulation not rounded" hvopl3_rvv.inc 's/M = __riscv_vfmul_vf_f32m1(hq_mod
 try "a quiet voice keeps its feedback" hvopl3_rvv.inc 's/if (quiet) c.hq_fb0\[ch\] = c.hq_fb1\[ch\] = c.hq_fb2\[ch\] = c.hq_fb3\[ch\] = 0.0f;/if (0) c.hq_fb0[ch] = 0.0f;/'
 try "lanes kept over an LFO step" hvopl3.cpp '/if (pm != c.pm) {/{n;d;}'
 try "lanes kept over a register write" hvopl3.cpp '/^void write(Chip &c, uint32_t reg, uint8_t v) {/{n;d;}' t_ext
+try "lanes kept over render_split" hvopl3.cpp 's/\tHV_LANES_STALE(c);   \/\/ the lanes are not used here: what they keep goes stale/\t(void)0;/' t_ext
 # v_trunc without rtz: its step, its sign, its |x| left out
 try "no-rtz truncation: not stepped down" hvopl3_rvv.inc 's/return __riscv_vsub_vx_i32m1_mu(__riscv_vmflt_vv_f32m1_b32(x, __riscv_vfcvt_f_x_v_f32m1(n, vl), vl), n, n, 1, vl);/return n;/' "" -DHVOPL_NO_RTZ
 try "no-rtz truncation: the sign not put back" hvopl3_rvv.inc 's/return __riscv_vrsub_vx_i32m1_mu(__riscv_vmflt_vf_f32m1_b32(x, 0.0f, vl), n, n, 0, vl);/return n;/' "" -DHVOPL_NO_RTZ

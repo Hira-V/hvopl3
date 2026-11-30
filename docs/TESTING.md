@@ -83,8 +83,8 @@ EVENTS=F sh bench/a25/drv.sh  # ... and a real song's 8 s (tools/build/render_op
 ```
 
 `tools/build/render_opl3 SONG.mid OUT.wav` (make -C tools) renders a Standard MIDI File through the driver to
-a WAV for listening (`--help`: every option; docs/DRIVER.md section 12): the host's common options
+a WAV for listening (`--help`: every option; docs/DRIVER.md section 13): the host's common options
 (`--rate 48000|96000`, `--format`, `--gain`, `--tail`, ...) and the driver's (`--bank`, `--levels`,
 `--chips`, `--hq`, `--hard-pan`, `--linear`, `--stream`, `--buses`, `--dump`). MIDI files and WAVs are
 never committed.
-docs/DRIVER.md section 12 lists what t_drv checks.
+docs/DRIVER.md section 13 lists what t_drv checks.

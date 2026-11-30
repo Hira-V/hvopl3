@@ -293,6 +293,186 @@ static void t_mix() {
 	{ const Output o = {d, nullptr, nullptr, false}; render(c, o, M); }
 	CHECK(!memcmp(d, d2, sizeof d2), "a gain raised past the bound after it held: the slow path's bits");
 }
+// render_split: render() split by channel into outputs that add up to its samples. Each output against its
+// definition, computed here in 64 bits from the voices' own rows (as t_mix): in the outputs' order, output g
+// is round(the sums of outputs 0..g) - round(the sums of outputs 0..g-1), dry and each bus, sample by sample;
+// where the dry total clips, output 0 carries the clip; an output without buses sends to output 0's. Then:
+// the outputs' sum is render()'s, bit for bit; an output with no voice is exactly 0; every route 0 is render();
+// the cuts do not matter; the drums go by their own channels; render() and render_split() interleave freely.
+static void t_split() {
+	static Chip c, twin, one;
+	enum : uint32_t { V = 9, M = 1024, G = 5 };   // output 4: no voice routed to it
+	static int32_t row[V][M], d[G][2 * M], r[G][2 * M], h[G][2 * M], pd[2 * M], pr[2 * M], ph[2 * M];
+	static const uint8_t ROUTE[CHANNELS] = {2, 0, 3, 1, 2, 0, 3, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+	static const uint8_t ZERO[CHANNELS] = {};
+	const auto voices = [](Chip &x, uint32_t fl, uint32_t only, bool same = false) {
+		start(x, fl);
+		for (uint32_t ch = 0; ch < V; ++ch) {
+			if (only < V && ch != only) continue;
+			op(x, ch, 0, same ? 0 : 20 + ch); op(x, ch, 1, same ? 0 : ch);
+			write(x, chr(ch, 0xC0), uint8_t(0x30 | (same ? 1 : ch & 1)));
+			write(x, chr(ch, 0xA0), uint8_t(same ? 0x40 : 0x40 + 17 * ch)); write(x, chr(ch, 0xB0), 0x32);
+		}
+	};
+	for (uint32_t ch = 0; ch < V; ++ch) {
+		voices(one, NO_PAN_LAW | NO_CLIP, ch);
+		const Output o = {pd, nullptr, nullptr, false};
+		render(one, o, M);
+		for (uint32_t j = 0; j < M; ++j) row[ch][j] = pd[2 * j];
+	}
+	// outputs 0..4; 2 adds to what it holds; 3 has no buses (its sends go to output 0's)
+	const auto outs = [](Output *o) {
+		for (uint32_t g = 0; g < G; ++g) {
+			for (uint32_t i = 0; i < 2 * M; ++i) { d[g][i] = g == 2 ? 1000 + int32_t(i) : 0x5555; r[g][i] = h[g][i] = 0; }
+			o[g] = Output{d[g], g == 3 ? nullptr : r[g], g == 3 ? nullptr : h[g], g == 2};
+		}
+	};
+	const auto plain = [](Chip &x, uint32_t n) {
+		memset(pr, 0, sizeof pr); memset(ph, 0, sizeof ph);
+		const Output o = {pd, pr, ph, false};
+		return render(x, o, n);
+	};
+	// same: every voice additive at one pitch, in phase (t_mix's), so the total clips on the fast path
+	struct Case { const char *name; int8_t gain; uint32_t fl; bool same; };
+	const Case cases[] = {{"fast", 0, NO_CLIP, false}, {"fast, loud", 6, NO_CLIP, false}, {"past the bound", 32, NO_CLIP, false},
+	                      {"MIX_SLOW", 0, NO_CLIP | MIX_SLOW, false}, {"clipped", 32, 0, false}, {"clipped, fast", 0, 0, true}};
+	for (const Case &k : cases) {
+		if (k.same) {   // rows of their own: each voice alone at unity
+			for (uint32_t ch = 0; ch < V; ++ch) {
+				voices(one, NO_PAN_LAW | NO_CLIP, ch, true);
+				const Output o = {pd, nullptr, nullptr, false};
+				render(one, o, M);
+				for (uint32_t j = 0; j < M; ++j) row[ch][j] = pd[2 * j];
+			}
+		}
+		for (Chip *x : {&c, &twin}) {
+			voices(*x, k.fl, V, k.same);
+			for (uint32_t ch = 0; ch < V; ++ch) {
+				set_pan(*x, ch, uint8_t(ch * 15)); set_sends(*x, ch, uint8_t(30 + 10 * ch), uint8_t(120 - 13 * ch));
+				set_gain(*x, ch, int8_t(k.gain >= 32 ? 32 : ch == 2 ? k.gain : ch % 3));
+			}
+		}
+		Output o[G];
+		outs(o);
+		const uint32_t res = render_split(c, o, G, ROUTE, M);
+		const uint32_t pres = plain(twin, M);
+		CHECK(res == pres, "%s: the result, render()'s", k.name);
+#if !(defined(__riscv_dsp) && !defined(__riscv_vector))   // the A25 splits by its slow mix always
+		CHECK((c.mix_bound == 1) == (k.gain < 32 && !(k.fl & MIX_SLOW)), "%s: the path (bound %u)", k.name, c.mix_bound);
+#endif
+		int bad_def = 0, bad_sum = 0, clipped = 0;
+		for (uint32_t j = 0; j < M; ++j) {
+			for (uint32_t sig = 0; sig < 6; ++sig) {   // dry l, r; reverb l, r; chorus l, r
+				int64_t cum = 0, prev = 0, sum = 0;
+				int64_t got[G] = {};
+				for (uint32_t g = 0; g < G; ++g) {
+					for (uint32_t ch = 0; ch < V; ++ch) {
+						if (ROUTE[ch] != g) continue;
+						const int64_t cl = c.coef_l[ch], cr = c.coef_r[ch], cf = sig & 1 ? cr : cl;
+						const int64_t q = sig < 2 ? cf : (cf * (sig < 4 ? c.rev_q[ch] : c.cho_q[ch]) + 512) >> 10;
+						cum += row[ch][j] * q;
+					}
+					const int64_t rr = sig < 2 ? (cum + 2048) >> 12 : (cum + 8192) >> 14;
+					got[sig < 2 || g != 3 ? g : 0] += rr - prev;   // output 3's buses are output 0's
+					prev = rr;
+				}
+				if (sig < 2 && !(k.fl & NO_CLIP)) {
+					const int64_t cl = prev > 32767 ? 32767 : prev < -32768 ? -32768 : prev;
+					clipped += cl != prev;
+					got[0] += cl - prev;
+				}
+				for (uint32_t g = 0; g < G; ++g) {
+					const int32_t *b = sig < 2 ? d[g] : sig < 4 ? r[g] : h[g];
+					const int64_t base = sig < 2 ? (g == 2 ? 1000 + 2 * int64_t(j) + (sig & 1) : 0) : 0;
+					const int64_t v = b[2 * j + (sig & 1)] - base;
+					bad_def += v != got[g];
+					sum += v;
+				}
+				const int32_t *p = sig < 2 ? pd : sig < 4 ? pr : ph;
+				bad_sum += sum != p[2 * j + (sig & 1)];
+			}
+		}
+		CHECK(bad_def == 0, "render_split (%s): %d samples off the definition", k.name, bad_def);
+		CHECK(bad_sum == 0, "render_split (%s): %d samples where the outputs do not add up to render()'s", k.name, bad_sum);
+		if (!(k.fl & NO_CLIP)) CHECK(clipped > 0, "%s: the total clips somewhere (%d)", k.name, clipped);
+		int nz4 = 0, nz[G] = {};
+		for (uint32_t i = 0; i < 2 * M; ++i) { nz4 += d[4][i] != 0 || r[4][i] != 0 || h[4][i] != 0; for (uint32_t g = 0; g < 4; ++g) nz[g] += d[g][i] != (g == 2 ? 1000 + int32_t(i) : 0); }
+		CHECK(nz4 == 0, "%s: the output no voice goes to is exactly 0 (%d samples not)", k.name, nz4);
+		CHECK(nz[0] && nz[1] && nz[2] && nz[3], "%s: every output with voices sounds", k.name);
+		// every route 0, and one output: render()'s samples
+		for (uint32_t n : {uint32_t(G), uint32_t(1)}) {
+			for (Chip *x : {&c, &twin}) voices(*x, k.fl, V);
+			for (Chip *x : {&c, &twin}) for (uint32_t ch = 0; ch < V; ++ch) { set_pan(*x, ch, uint8_t(ch * 15)); set_sends(*x, ch, 40, 20); set_gain(*x, ch, k.gain); }
+			outs(o);
+			render_split(c, o, n, n == 1 ? ROUTE : ZERO, M);
+			plain(twin, M);
+			CHECK(!memcmp(d[0], pd, sizeof pd) && !memcmp(r[0], pr, sizeof pr) && !memcmp(h[0], ph, sizeof ph), "%s, %u output(s), all to 0: render()'s samples", k.name, n);
+		}
+	}
+	// the cuts: 1..7 frame calls give one call's samples, every output
+	{
+		static int32_t A[G][2 * M];
+		voices(c, 0, V); Output o[G]; outs(o); render_split(c, o, G, ROUTE, M);
+		for (uint32_t g = 0; g < G; ++g) memcpy(A[g], d[g], sizeof A[g]);
+		voices(c, 0, V); outs(o);
+		for (uint32_t i = 0, n = 1; i < M; i += n, n = n % 7 + 1) {
+			if (i + n > M) n = M - i;
+			Output p[G];
+			for (uint32_t g = 0; g < G; ++g) p[g] = Output{o[g].dry + 2 * i, o[g].rev ? o[g].rev + 2 * i : nullptr, o[g].cho ? o[g].cho + 2 * i : nullptr, o[g].add_dry};
+			render_split(c, p, G, ROUTE, n);
+		}
+		int diff = 0;
+		for (uint32_t g = 0; g < G; ++g) diff += memcmp(A[g], d[g], sizeof A[g]) != 0;
+		CHECK(diff == 0, "render_split in 1..7 frame calls: %d outputs differ from one call", diff);
+	}
+	// render() and render_split() in turn on one chip, every mode: the outputs add up to a twin's render()
+	for (uint32_t fl : {uint32_t(0), uint32_t(HQ_PHASE | HQ_ENVELOPE | HQ_MODULATION), uint32_t(HQ_ENVELOPE)}) {
+		voices(c, fl | NO_CLIP, V); voices(twin, fl | NO_CLIP, V);
+		int bad = 0;
+		for (uint32_t b = 0; b < 12; ++b) {
+			const uint32_t n = 100 + 37 * b;
+			Output o[G]; outs(o);
+			if (b % 3 == 1) { const Output p = {d[0], r[0], h[0], false}; render(c, p, n); for (uint32_t i = 0; i < 2 * n; ++i) d[1][i] = d[2][i] = d[3][i] = d[4][i] = 0; }
+			else { render_split(c, o, G, ROUTE, n); for (uint32_t i = 0; i < 2 * n; ++i) d[2][i] -= 1000 + int32_t(i); }
+			plain(twin, n);
+			for (uint32_t i = 0; i < 2 * n; ++i) bad += d[0][i] + d[1][i] + d[2][i] + d[3][i] + d[4][i] != pd[i];
+		}
+		CHECK(bad == 0, "flags %u, render() and render_split() in turn: %d samples off a twin's render()", fl, bad);
+	}
+	// rhythm mode: each drum goes by its own channel (bass drum 6, hi-hat and snare 7, tom and cymbal 8), the
+	// kept row in either order. The one routed to output 0 alone there: exactly a twin's render() with the
+	// other two channels' outputs off (their C0 bits clear). The three channels' pans, gains and sends differ.
+	const auto mixer = [](Chip &x) { set_pan(x, 6, 40); set_pan(x, 7, 10); set_pan(x, 8, 120); set_gain(x, 8, -5); set_gain(x, 6, 3); };
+	for (uint32_t fl : {uint32_t(0), uint32_t(HQ_PHASE | HQ_ENVELOPE)}) {
+		static const uint8_t RR[3][3] = {{0, 2, 1}, {1, 0, 2}, {2, 1, 0}};   // channels 6, 7, 8's outputs
+		for (uint32_t x = 0; x < 3; ++x) {
+			uint8_t route[CHANNELS] = {};
+			for (uint32_t i = 0; i < 3; ++i) route[6 + i] = RR[x][i];
+			drums(c, fl | NO_CLIP, 0x1F); mixer(c);
+			Output o[G]; outs(o);
+			render_split(c, o, 3, route, M);
+			drums(twin, fl | NO_CLIP, 0x1F); mixer(twin);
+			for (uint32_t i = 0; i < 3; ++i) if (i != x) write(twin, chr(6 + i, 0xC0), 0x00);
+			plain(twin, M);
+			CHECK(!memcmp(d[0], pd, sizeof pd), "flags %u: channel %u's drums alone in output 0", fl, 6 + x);
+			drums(twin, fl | NO_CLIP, 0x1F); mixer(twin);
+			plain(twin, M);
+			int bad = 0, nz1 = 0, nz2 = 0;
+			for (uint32_t i = 0; i < 2 * M; ++i) { bad += d[0][i] + d[1][i] + d[2][i] - 1000 - int32_t(i) != pd[i]; nz1 += d[1][i] != 0; nz2 += d[2][i] != 1000 + int32_t(i); }
+			CHECK(bad == 0 && nz1 && nz2, "flags %u, channel %u to 0: the drums add up to render()'s (%d off), each output sounds", fl, 6 + x, bad);
+		}
+	}
+	// the C ABI
+	{
+		voices(c, 0, V); voices(twin, 0, V);
+		Output o[G]; outs(o);
+		render_split(twin, o, 3, ROUTE, M);
+		static int32_t e[3][2 * M];
+		int32_t *const dd[3] = {e[0], e[1], e[2]};
+		CHECK(hvopl3_render_split(&c, dd, nullptr, nullptr, 0, 3, ROUTE, M) == SOUNDED, "the C ABI");
+		CHECK(!memcmp(e[0], d[0], sizeof e[0]) && !memcmp(e[1], d[1], sizeof e[1]), "the C ABI's samples");
+	}
+}
 // play(): the same samples as driving each call by hand, with the extensions in the stream (HVO2 records).
 static void t_play() {
 	static Chip a[2], b[2];
@@ -387,7 +567,7 @@ static void t_version() {
 // then on exactly silent -- FM and additive, 2-op and 4-op, plain and high quality, at +24 dB of gain,
 // with tremolo.
 static void t_inaudible() {
-	for (uint32_t flags : {0u, uint32_t(HQ_PHASE | HQ_ENVELOPE | HQ_MODULATION | NO_CLIP)})
+	for (uint32_t flags : {uint32_t(0), uint32_t(HQ_PHASE | HQ_ENVELOPE | HQ_MODULATION | NO_CLIP)})
 		for (uint32_t kind = 0; kind < 3; ++kind) {   // 0 FM 2-op, 1 additive 2-op, 2 4-op (FM-FM)
 			static Chip c;
 			start(c, flags);
@@ -442,6 +622,7 @@ int main() {
 	t_live();
 	t_cuts();
 	t_mix();
+	t_split();
 	t_play();
 	t_reader();
 	t_hq_drums();

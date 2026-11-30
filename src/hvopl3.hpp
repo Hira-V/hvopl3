@@ -13,8 +13,8 @@
 // The version, semantic (major.minor.patch). HVOPL3_VERSION_NUMBER orders as an integer
 // (major * 10000 + minor * 100 + patch); version() returns the compiled library's, to compare.
 #define HVOPL3_VERSION_MAJOR 0
-#define HVOPL3_VERSION_MINOR 12
-#define HVOPL3_VERSION_PATCH 1
+#define HVOPL3_VERSION_MINOR 13
+#define HVOPL3_VERSION_PATCH 0
 #define HVOPL3_VERSION_NUMBER (HVOPL3_VERSION_MAJOR * 10000 + HVOPL3_VERSION_MINOR * 100 + HVOPL3_VERSION_PATCH)
 #define HVOPL3_STR_(x) #x
 #define HVOPL3_XSTR_(x) HVOPL3_STR_(x)
@@ -118,7 +118,7 @@ struct Chip {
 };
 
 uint32_t version();          // the library's HVOPL3_VERSION_NUMBER: differs from the header's on a mismatch
-const char *version_string();  // the library's HVOPL3_VERSION, e.g. "0.12.1"
+const char *version_string();  // the library's HVOPL3_VERSION, e.g. "0.13.0"
 
 void init(Chip &, Rate, uint32_t flags = 0);
 void write(Chip &, uint32_t reg, uint8_t value);   // 0x000..0x1FF, in force at the next sample
@@ -127,6 +127,15 @@ void set_sends(Chip &, uint32_t channel, uint8_t reverb, uint8_t chorus); // 0..
 void set_gain(Chip &, uint32_t channel, int8_t level);                    // 0.75 dB steps, -32..32
 void set_flags(Chip &, uint32_t flags);
 uint32_t render(Chip &, const Output &, uint32_t frames);
+// render(), split by channel into n outputs: channel ch's voice goes to outs[route[ch]] (a 4-op pair by its
+// first channel's route; in rhythm mode the bass drum by channel 6's, hi-hat and snare by 7's, tom and cymbal
+// by 8's; a route past n - 1 is 0). Each output as render()'s: its dry written, or added to (its add_dry), its
+// buses added to. The buses are made when outs[0] has them; an output without its own sends to outs[0]'s.
+// The outputs add up to render()'s samples exactly: in the order 0, 1, ..., output g is the mix's rounding of
+// the sums of outputs 0..g, less that of 0..g-1 (each sample, dry and each bus), so it is exactly 0 where its
+// voices make nothing and within one unit of its own voices' sum rounded alone; where render() would clip the
+// dry output, outs[0] carries the clip (docs/DESIGN.md). n = 1, or every route 0: render()'s samples.
+uint32_t render_split(Chip &, const Output *outs, uint32_t n, const uint8_t *route, uint32_t frames);
 // One command stream for every target: HVO2 records (register writes, extensions, resets, runs; the
 // format is docs/TRACE-FORMAT.md's) applied in order to up to 32 chips, each chip adding to the Output
 // from its own timeline's position. The caller clears dry and the buses. `flags` are the chips' (RESET
@@ -156,5 +165,8 @@ void hvopl3_set_sends(void *chip, uint32_t channel, uint8_t reverb, uint8_t chor
 void hvopl3_set_gain(void *chip, uint32_t channel, int8_t level);
 void hvopl3_set_flags(void *chip, uint32_t flags);
 uint32_t hvopl3_render(void *chip, int32_t *dry, int32_t *rev, int32_t *cho, int add_dry, uint32_t frames);
+// render_split: n outputs (at most 19), dry[i], rev[i] and cho[i] output i's (rev, cho or an entry null: none)
+uint32_t hvopl3_render_split(void *chip, int32_t *const *dry, int32_t *const *rev, int32_t *const *cho, int add_dry,
+                             uint32_t n, const uint8_t *route, uint32_t frames);
 int hvopl3_inaudible(const void *chip, uint32_t channel);
 }

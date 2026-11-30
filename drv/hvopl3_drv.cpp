@@ -15,6 +15,11 @@ uint32_t HVOPL3_DRV_CHIP_RENDER(hvopl3::Chip &, const hvopl3::Output &, uint32_t
 #else
 #define HVOPL3_DRV_CHIP_RENDER ::hvopl3::render
 #endif
+#ifdef HVOPL3_DRV_CHIP_RENDER_SPLIT
+uint32_t HVOPL3_DRV_CHIP_RENDER_SPLIT(hvopl3::Chip &, const hvopl3::Output *, uint32_t, const uint8_t *, uint32_t);
+#else
+#define HVOPL3_DRV_CHIP_RENDER_SPLIT ::hvopl3::render_split
+#endif
 
 namespace hvopl3 {
 namespace drv {
@@ -58,6 +63,27 @@ inline uint32_t clamp7(int32_t v) { return v < 0 ? 0u : v > 127 ? 127u : uint32_
 inline uint32_t chip_bits(uint32_t k) { return (k & 3) << 4 | (k >> 2) << 29; }   // HVO2: 5..4, then 31..29
 inline void emit(Driver &d, uint32_t w) { if (d.rec_n < d.rec_cap) d.rec[d.rec_n++] = w; }
 
+inline Output shifted(const Output &o, uint32_t at) {
+	return Output{o.dry + at, o.rev ? o.rev + at : nullptr, o.cho ? o.cho + at : nullptr, true};
+}
+// Parts out on their own (render_parts): chip k's n frames split by channel, each sounding channel to its
+// part's output if the part is in the mask, else to the main one (hvopl3::render_split, outputs in the
+// parts' order). Only this chip's parts are outputs: the others would add nothing. (Every channel's part,
+// not only the sounding channels': a key written since the chip's last render is not in `active` yet.)
+void flush_parts(Driver &d, uint32_t k, uint32_t n) {
+	const uint32_t at = 2 * d.done[k];
+	const Slot *sl = d.slot + k * CHANNELS;
+	uint32_t used = 0;
+	for (uint32_t ch = 0; ch < CHANNELS; ++ch) used |= 1u << sl[ch].part;
+	used &= d.part_mask;
+	Output outs[1 + MIDI_CHANNELS];
+	uint8_t idx[MIDI_CHANNELS], route[CHANNELS];
+	outs[0] = shifted(d.out, at);
+	uint32_t nout = 1;
+	for (uint32_t m = used; m; m &= m - 1) { const uint32_t p = lowest(m); idx[p] = uint8_t(nout); outs[nout++] = shifted(d.parts[p], at); }
+	for (uint32_t ch = 0; ch < CHANNELS; ++ch) route[ch] = (used >> sl[ch].part & 1) ? idx[sl[ch].part] : 0;
+	d.sounded |= HVOPL3_DRV_CHIP_RENDER_SPLIT(d.chips[k], outs, nout, route, n);
+}
 // The chip made (or advanced) up to the block's position.
 void flush(Driver &d, uint32_t k) {
 	const uint32_t n = d.pos - d.done[k];
@@ -71,6 +97,8 @@ void flush(Driver &d, uint32_t k) {
 			emit(d, 5 | chip_bits(k) | m << 6 | native);
 			left -= m;
 		}
+	} else if (d.part_mask) {
+		flush_parts(d, k, n);
 	} else {
 		const uint32_t o = 2 * d.done[k];
 		const Output p = {d.out.dry + o, d.out.rev ? d.out.rev + o : nullptr, d.out.cho ? d.out.cho + o : nullptr, true};
@@ -706,6 +734,9 @@ void start_voice(Driver &d, uint32_t g) {
 	apply_sends(d, g);
 	apply_pitch(d, g, true);
 	if (s.role != R_PSEUDO2) glist_add(d, g, true);
+	// from here the channel's sound is this note's part (its writes above made the chip up to this frame); a
+	// 4-op voice is routed by its first channel
+	s.part = s.midi;
 }
 // A pending voice may start: re-strikes at once; cuts once their channel is silent (or after a few periods).
 bool ready(Driver &d, uint32_t g) {
@@ -1520,6 +1551,21 @@ uint32_t render(Driver &d, const Output &o, uint32_t frames) {
 	run(d, frames);
 	return d.sounded;
 }
+uint32_t render_parts(Driver &d, const Output &o, uint32_t mask, const Output *parts, uint32_t frames) {
+	mask &= (1u << MIDI_CHANNELS) - 1;
+	if (!mask || !parts) return render(d, o, frames);
+	if (d.cfg.stream || !frames) return 0;
+	for (uint32_t m = mask; m; m &= m - 1) {
+		const Output &p = parts[lowest(m)];
+		if (!p.add_dry) memset(p.dry, 0, size_t(frames) * 2 * sizeof(int32_t));
+	}
+	d.parts = parts;
+	d.part_mask = mask;
+	const uint32_t r = render(d, o, frames);
+	d.parts = nullptr;
+	d.part_mask = 0;
+	return r;
+}
 uint32_t render_stream(Driver &d, uint32_t *records, uint32_t capacity, uint32_t &count, uint32_t frames) {
 	count = 0;
 	if (!d.cfg.stream) return 0;
@@ -1565,6 +1611,14 @@ int hvopl3_drv_send(void *d, uint32_t offset, const uint8_t *m, uint32_t len) { 
 uint32_t hvopl3_drv_render(void *d, int32_t *dry, int32_t *rev, int32_t *cho, int add, uint32_t frames) {
 	const Output o = {dry, rev, cho, add != 0};
 	return drv::render(*static_cast<drv::Driver *>(d), o, frames);
+}
+uint32_t hvopl3_drv_render_parts(void *d, int32_t *dry, int32_t *rev, int32_t *cho, int add, uint32_t mask,
+                                 int32_t *const *pd, int32_t *const *pr, int32_t *const *pc, uint32_t frames) {
+	const Output o = {dry, rev, cho, add != 0};
+	Output parts[drv::MIDI_CHANNELS];
+	for (uint32_t p = 0; p < drv::MIDI_CHANNELS; ++p)
+		parts[p] = Output{pd ? pd[p] : nullptr, pr ? pr[p] : nullptr, pc ? pc[p] : nullptr, add != 0};
+	return drv::render_parts(*static_cast<drv::Driver *>(d), o, pd ? mask : 0, parts, frames);
 }
 uint32_t hvopl3_drv_render_stream(void *d, uint32_t *records, uint32_t capacity, uint32_t *count, uint32_t frames) {
 	uint32_t n = 0;

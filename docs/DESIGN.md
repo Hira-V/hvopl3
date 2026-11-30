@@ -80,6 +80,28 @@ events, which are where seg_hq's segments start, and kept from one block to the 
 a key, a flag or an LFO step (`h_ok`). A quiet voice stays in its lane (its phases run there) with its row
 writes masked off. The rhythm pair stays scalar (one voice; it matters only in s_rhythm).
 
+## Outputs by channel (render_split)
+
+A host may want some channels on outputs of their own (the MIDI driver's parts). The mix is a sum rounded
+once, so the outputs cannot each be rounded alone and still add up to the one output. `render_split` keeps
+the mix's sums and its rounding, and cuts them up instead: the voices are mixed a group at a time (the
+channels of one output), in the outputs' order, into the same sums; after each group the sums are rounded
+as `render` rounds them (R), the group's output gets R and the next group's output -R. Output g ends with
+R(S_0 + .. + S_g) - R(S_0 + .. + S_g-1), sample by sample, dry and each bus:
+
+- the outputs add up to the last R, which is `render`'s sample; where `render` clips, the first output
+  carries the correction, so the sum is exact everywhere;
+- an output whose voices make nothing at a sample gets exactly 0 there; the first output is its own
+  voices' sum rounded alone, and every other one is within one unit of that;
+- it is a function of each sample's rows and routes only: the same in any block size, the same bits on
+  every target. The rows are mixed one at a time by the generic path (no lanes across voices; the A25's
+  slow mix), which is the mix's definition; the high-quality lanes are dropped (`h_ok`), as by a register
+  write. The rhythm pair's two rows are made together and may go to two outputs: the later one's row waits
+  in `mono[1]`, which no other voice uses.
+
+No memory is added to the chip: the "-R" goes straight into the next output, which the caller's buffers
+hold.
+
 ## What goes where
 
 | | Plan | Synthesize | Mix |
