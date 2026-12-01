@@ -1,0 +1,64 @@
+# hvopl3 -- A new FM synth modeled on the Yamaha OPL3, with accelerated paths for Hira-V
+# Copyright (C) 2026 Kevin H. Patterson
+# SPDX-License-Identifier: BSD-3-Clause (see LICENSE.txt)
+#
+# A release for each version tag (vX.Y.Z), with CHANGELOG.md's section for that version as its
+# notes. The tag must match the version in src/hvopl3.hpp. A release already made is left alone.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag against src/hvopl3.hpp
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          ver=$(sed -n -E 's/^#define HVOPL3_VERSION_(MAJOR|MINOR|PATCH) ([0-9]+).*/\2/p' src/hvopl3.hpp | paste -sd. -)
+          if [ "v${ver}" != "${tag%%-*}" ]; then
+            echo "::error::tag ${tag} doesn't match src/hvopl3.hpp's version ${ver}"
+            exit 1
+          fi
+          echo "VERSION=${ver}" >> "$GITHUB_ENV"
+
+      - name: Notes from CHANGELOG.md
+        run: |
+          # The lines under "## X.Y.Z (date)" up to the next "## ", each bullet or paragraph joined
+          # onto one line; relative links pointed at the tag.
+          awk -v ver="${VERSION}" '
+            function flush() { if (para != "") print para; para = "" }
+            /^## / { flush(); on = (index($0, "## " ver " ") == 1 || $0 == "## " ver); next }
+            !on { next }
+            /^$/ { flush(); print ""; next }
+            /^[-*] / { flush(); para = $0; next }
+            { sub(/^ +/, ""); para = (para == "") ? $0 : para " " $0 }
+            END { flush() }
+          ' CHANGELOG.md \
+            | sed -E "s#\]\(((docs|drv|src|tests|tools|bench)/[^)]*|[A-Z_]+\.(md|txt))\)#](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/\1)#g" \
+            | awk 'NF { started = 1 } started' > notes.md
+          if ! grep -q . notes.md; then
+            echo "::error::CHANGELOG.md has no section for ${VERSION}"
+            exit 1
+          fi
+          cat notes.md
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1; then
+            echo "A release for ${GITHUB_REF_NAME} already exists; leaving it."
+            exit 0
+          fi
+          pre=
+          case "${GITHUB_REF_NAME}" in *-*) pre=--prerelease ;; esac
+          gh release create "${GITHUB_REF_NAME}" --verify-tag $pre \
+            --title "hvopl3 ${GITHUB_REF_NAME#v}" --notes-file notes.md
